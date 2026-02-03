@@ -3,10 +3,10 @@ import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 import numpy as np
-import pyaudio
-import audioop
 import threading
 import time
+import winsound
+import random
 
 # Initialize MediaPipe tasks
 BaseOptions = mp.tasks.BaseOptions
@@ -27,15 +27,9 @@ hand_options = HandLandmarkerOptions(
     num_hands=2
 )
 
-# Audio parameters
-CHUNK = 1024
-FORMAT = pyaudio.paInt16
-CHANNELS = 1
-RATE = 44100
-THRESHOLD = 500  # Adjust based on environment
-
-# Global variable for noise detection
-noise_detected = False
+# Variables for hand movement detection
+prev_hand_positions = []
+movement_threshold = 5  # Lower threshold for micro movements (in pixels)
 
 def eye_aspect_ratio(landmarks, eye_indices):
     # Calculate EAR for eye openness
@@ -79,38 +73,37 @@ def detect_eyes(frame):
     return "No Face Detected"
 
 def detect_hands(frame):
+    global prev_hand_positions
+    h, w, _ = frame.shape
     mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
     with HandLandmarker.create_from_options(hand_options) as hand_landmarker:
         hand_result = hand_landmarker.detect(mp_image)
+        current_positions = []
         if hand_result.hand_landmarks:
-            return f"Hands Detected: {len(hand_result.hand_landmarks)}"
-    return "No Hands Detected"
+            for hand_landmarks in hand_result.hand_landmarks:
+                # Use wrist position as representative
+                wrist = hand_landmarks[0]  # Assuming index 0 is wrist
+                current_positions.append((wrist.x * w, wrist.y * h))  # Scale to pixel coordinates
+        
+        # Check for movement
+        moving = False
+        if prev_hand_positions and current_positions:
+            for curr in current_positions:
+                min_dist = min(np.linalg.norm(np.array(curr) - np.array(prev)) for prev in prev_hand_positions)
+                if min_dist > movement_threshold:
+                    moving = True
+                    break
+        
+        prev_hand_positions = current_positions
+        
+        presence = len(hand_result.hand_landmarks) > 0
+        return presence, moving
 
-def audio_callback(in_data, frame_count, time_info, status):
-    global noise_detected
-    rms = audioop.rms(in_data, 2)
-    if rms > THRESHOLD:
-        noise_detected = True
-    else:
-        noise_detected = False
-    return (in_data, pyaudio.paContinue)
-
-def detect_noise():
-    p = pyaudio.PyAudio()
-    stream = p.open(format=FORMAT,
-                    channels=CHANNELS,
-                    rate=RATE,
-                    input=True,
-                    frames_per_buffer=CHUNK,
-                    stream_callback=audio_callback)
-    stream.start_stream()
-    while True:
-        time.sleep(0.1)  # Check periodically
-        if not stream.is_active():
-            break
-    stream.stop_stream()
-    stream.close()
-    p.terminate()
+def get_fake_vitals():
+    heart_rate = random.randint(60, 100)
+    blood_pressure = f"{random.randint(110, 130)}/{random.randint(70, 90)}"
+    temperature = round(random.uniform(36.5, 37.5), 1)
+    return heart_rate, blood_pressure, temperature
 
 def main():
     cap = cv2.VideoCapture(0)
@@ -118,28 +111,31 @@ def main():
         print("Error: Could not open camera.")
         return
 
-    # Start noise detection in a separate thread
-    audio_thread = threading.Thread(target=detect_noise)
-    audio_thread.daemon = True
-    audio_thread.start()
-
     while True:
         ret, frame = cap.read()
         if not ret:
             break
 
         eye_status = detect_eyes(frame)
-        hand_status = detect_hands(frame)
-        noise_status = "Noise Detected" if noise_detected else "No Noise"
+        hand_presence, hand_moving = detect_hands(frame)
+        vitals = get_fake_vitals()
 
         # Apply makeshift thermal filter
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         thermal = cv2.applyColorMap(gray, cv2.COLORMAP_JET)
 
+        eyes_open = eye_status == "Eyes Open"
+
+        if eyes_open and hand_moving:
+            # Play warning sound
+            winsound.Beep(1000, 500)
+
         # Display results on thermal frame
         cv2.putText(thermal, f"Eyes: {eye_status}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
-        cv2.putText(thermal, f"Hands: {hand_status}", (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
-        cv2.putText(thermal, f"Noise: {noise_status}", (10, 110), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        cv2.putText(thermal, f"Hands: {'Moving' if hand_moving else 'Detected' if hand_presence else 'Not Detected'}", (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        cv2.putText(thermal, f"Heart Rate: {vitals[0]} bpm", (10, 110), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        cv2.putText(thermal, f"Blood Pressure: {vitals[1]} mmHg", (10, 150), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        cv2.putText(thermal, f"Temperature: {vitals[2]} C", (10, 190), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
 
         cv2.imshow('Thermal Detection', thermal)
 
